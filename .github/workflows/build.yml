@@ -19,8 +19,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Android SDK einrichten
-        uses: android-actions/setup-android@v3
+      - name: Android SDK Lizenzen akzeptieren
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
 
       - name: Gradle 8.7 einrichten
         uses: gradle/actions/setup-gradle@v4
@@ -31,7 +32,7 @@ jobs:
         run: |
           PROJ_FILE=$(find . -maxdepth 4 -name "settings.gradle.kts" | head -n 1)
           if [ -z "$PROJ_FILE" ]; then
-            echo "FEHLER: settings.gradle.kts nicht im Repository gefunden! Vorhandene Dateien:"
+            echo "FEHLER: settings.gradle.kts nicht gefunden! Inhalt des Repos:"
             find . -maxdepth 3
             exit 1
           fi
