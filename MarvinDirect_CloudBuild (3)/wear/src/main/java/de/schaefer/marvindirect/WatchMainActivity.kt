@@ -14,12 +14,15 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -54,13 +57,21 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var activeJob: Job? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var isListening = false
+    private var isActivityResumed = false
     private var pulseAnimator: ObjectAnimator? = null
+
+    private val autoFollowUpRunnable = Runnable {
+        if (isActivityResumed && !isListening && MarvinPrefs.isAutoListen(this)) {
+            checkMicAndStart()
+        }
+    }
 
     private lateinit var rootScroll: ScrollView
     private lateinit var statusText: TextView
@@ -133,6 +144,20 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        mainHandler.removeCallbacksAndMessages(null)
+        if (isListening) {
+            stopInlineListening()
+        }
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(EXTRA_FROM_COMPLICATION, false) || MarvinPrefs.isAutoListen(this)) {
@@ -147,6 +172,24 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val res = tts?.setLanguage(Locale.GERMAN)
             tts?.setSpeechRate(1.08f)
             ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    mainHandler.post {
+                        statusText.text = "Marvin spricht …"
+                    }
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == "watch_reply") {
+                        mainHandler.removeCallbacks(autoFollowUpRunnable)
+                        mainHandler.postDelayed(autoFollowUpRunnable, 450)
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {}
+            })
         }
     }
 
@@ -158,7 +201,6 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         ).toInt()
 
     private fun buildRoundWatchUi() {
-        // Optimiert fuer rundes 45mm Pixel Watch AMOLED Display + Kronen-Scrolling
         val screenWidth = resources.displayMetrics.widthPixels
         val safeSidePad = (screenWidth * 0.13f).toInt()
         val safeTopBottomPad = (screenWidth * 0.16f).toInt()
@@ -199,9 +241,17 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             background = micBg
             setOnClickListener {
+                mainHandler.removeCallbacks(autoFollowUpRunnable)
+                val wasSpeaking = tts?.isSpeaking == true
                 tts?.stop()
+
                 if (isListening) {
                     stopInlineListening()
+                    statusText.text = "Pausiert"
+                } else if (wasSpeaking) {
+                    // 1-Tipp Barge-In: kurz warten bis Audio-Kanal frei ist, dann sofort zuhoeren
+                    statusText.text = "Sprich jetzt …"
+                    mainHandler.postDelayed({ checkMicAndStart() }, 180)
                 } else {
                     checkMicAndStart()
                 }
@@ -225,13 +275,15 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setLineSpacing(0f, 1.2f)
             setPadding(0, dp(4), 0, dp(10))
             setOnClickListener {
-                // Kurzer Tipp auf den Text stoppt das Vorlesen sofort
+                // Kurzer Tipp auf den Text stoppt das Vorlesen ruhig ohne Auto-Neustart
+                mainHandler.removeCallbacks(autoFollowUpRunnable)
                 tts?.stop()
+                statusText.text = "Marvin bereit"
             }
         }
         col.addView(mainText)
 
-        // Kleiner Dezenter Settings-Toggle ganz unten
+        // Kleiner dezenter Settings-Toggle ganz unten
         val settingsToggle = TextView(this).apply {
             text = "⚙ Optionen"
             setTextColor(Color.parseColor("#64748B"))
@@ -263,7 +315,7 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         settingsPanel.addView(watchTtsSwitch)
 
         watchAutoSwitch = Switch(this).apply {
-            text = "Auto-Mikro"
+            text = "Dialog-Mikro"
             setTextColor(Color.WHITE)
             textSize = 12f
             setOnCheckedChangeListener { _, checked ->
@@ -327,6 +379,7 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun beginVoiceInput() {
+        mainHandler.removeCallbacks(autoFollowUpRunnable)
         tts?.stop()
         hapticTick(25)
 
@@ -358,13 +411,23 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                     override fun onError(error: Int) {
                         setListeningVisual(false)
-                        if (error == SpeechRecognizer.ERROR_CLIENT ||
-                            error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
-                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                        ) {
-                            openWearSpeechOverlay()
-                        } else {
-                            statusText.text = "Erneut tippen"
+                        when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                                statusText.text = "Marvin bereit"
+                            }
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                                mainHandler.postDelayed({
+                                    if (isActivityResumed && !isListening) beginVoiceInput()
+                                }, 250)
+                            }
+                            SpeechRecognizer.ERROR_CLIENT,
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                                openWearSpeechOverlay()
+                            }
+                            else -> {
+                                statusText.text = "Erneut tippen"
+                            }
                         }
                     }
 
@@ -377,7 +440,7 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         if (!spoken.isNullOrEmpty()) {
                             sendToMarvin(spoken)
                         } else {
-                            statusText.text = "Erneut tippen"
+                            statusText.text = "Marvin bereit"
                         }
                     }
 
@@ -424,8 +487,10 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun stopInlineListening() {
+        mainHandler.removeCallbacks(autoFollowUpRunnable)
         try {
             speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
         } catch (_: Exception) {}
         setListeningVisual(false)
     }
@@ -455,6 +520,7 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun sendToMarvin(spokenText: String) {
+        mainHandler.removeCallbacks(autoFollowUpRunnable)
         hapticTick(20)
         statusText.text = "Marvin denkt …"
         mainText.text = "„$spokenText“"
@@ -473,8 +539,10 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 mainText.text = res.displayText
                 rootScroll.requestFocus()
 
-                if (MarvinPrefs.isTtsEnabled(this@WatchMainActivity) && ttsReady) {
+                if (MarvinPrefs.isTtsEnabled(this@WatchMainActivity) && ttsReady && res.speechText.isNotBlank()) {
                     tts?.speak(res.speechText, TextToSpeech.QUEUE_FLUSH, null, "watch_reply")
+                } else if (MarvinPrefs.isAutoListen(this@WatchMainActivity) && isActivityResumed) {
+                    mainHandler.postDelayed(autoFollowUpRunnable, 500)
                 }
             }.onFailure { err ->
                 statusText.text = "Fehler"
@@ -493,6 +561,7 @@ class WatchMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         try {
             unregisterReceiver(configReceiver)
         } catch (_: Exception) {}
