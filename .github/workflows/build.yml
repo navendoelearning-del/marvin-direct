@@ -28,18 +28,28 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Projektordner automatisch finden & APKs kompilieren
+      - name: Regex-Escapes fixen & APKs kompilieren
         run: |
           PROJ_FILE=$(find . -maxdepth 4 -name "settings.gradle.kts" | head -n 1)
           if [ -z "$PROJ_FILE" ]; then
-            echo "FEHLER: settings.gradle.kts nicht gefunden! Inhalt des Repos:"
-            find . -maxdepth 3
+            echo "FEHLER: settings.gradle.kts nicht gefunden!"
             exit 1
           fi
           PROJ_DIR=$(dirname "$PROJ_FILE")
           echo "Baue Projekt in Ordner: $PROJ_DIR"
           cd "$PROJ_DIR"
-          gradle :phone:assembleRelease :wear:assembleRelease --no-daemon --stacktrace
+
+          # Automatischer Fix für einfache Regex-Backslashes in WebhookClient.kt
+          python3 -c '
+          import glob, re
+          for p in glob.glob("**/WebhookClient.kt", recursive=True):
+              txt = open(p, encoding="utf-8").read()
+              txt = re.sub(r"(?<!\\)\\([\[\]\(\)sSdDwW*+?{}|^$.])", r"\\\\\1", txt)
+              open(p, "w", encoding="utf-8").write(txt)
+              print("Fixed escapes in:", p)
+          '
+
+          gradle :phone:assembleRelease :wear:assembleRelease --no-daemon
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp phone/build/outputs/apk/release/phone-release.apk "$GITHUB_WORKSPACE/dist/MarvinDirect-Phone.apk"
           cp wear/build/outputs/apk/release/wear-release.apk "$GITHUB_WORKSPACE/dist/MarvinDirect-PixelWatch.apk"
