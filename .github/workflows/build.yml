@@ -1,1 +1,48 @@
+name: Build Marvin Direct APKs (Phone + Pixel Watch)
 
+on:
+  push:
+    branches: [ "**" ]
+  workflow_dispatch:
+
+jobs:
+  build-apks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: "MarvinDirect_CloudBuild (3)"
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: JDK 17 einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Android SDK einrichten
+        uses: android-actions/setup-android@v3
+
+      - name: Gradle 8.7 einrichten
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Phone & Pixel Watch APKs kompilieren
+        run: gradle :phone:assembleRelease :wear:assembleRelease --no-daemon --stacktrace
+
+      - name: Fertige APKs sammeln
+        run: |
+          mkdir -p ../dist
+          cp phone/build/outputs/apk/release/phone-release.apk ../dist/MarvinDirect-Phone.apk
+          cp wear/build/outputs/apk/release/wear-release.apk ../dist/MarvinDirect-PixelWatch.apk
+          ls -lh ../dist/
+
+      - name: APKs als Download bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: MarvinDirect-APKs
+          path: dist/*.apk
+          if-no-files-found: error
