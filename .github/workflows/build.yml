@@ -8,9 +8,6 @@ on:
 jobs:
   build-apks:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: "MarvinDirect_CloudBuild (3)"
 
     steps:
       - name: Repository auschecken
@@ -30,15 +27,22 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Phone & Pixel Watch APKs kompilieren
-        run: gradle :phone:assembleRelease :wear:assembleRelease --no-daemon --stacktrace
-
-      - name: Fertige APKs sammeln
+      - name: Projektordner automatisch finden & APKs kompilieren
         run: |
-          mkdir -p ../dist
-          cp phone/build/outputs/apk/release/phone-release.apk ../dist/MarvinDirect-Phone.apk
-          cp wear/build/outputs/apk/release/wear-release.apk ../dist/MarvinDirect-PixelWatch.apk
-          ls -lh ../dist/
+          PROJ_FILE=$(find . -maxdepth 4 -name "settings.gradle.kts" | head -n 1)
+          if [ -z "$PROJ_FILE" ]; then
+            echo "FEHLER: settings.gradle.kts nicht im Repository gefunden! Vorhandene Dateien:"
+            find . -maxdepth 3
+            exit 1
+          fi
+          PROJ_DIR=$(dirname "$PROJ_FILE")
+          echo "Baue Projekt in Ordner: $PROJ_DIR"
+          cd "$PROJ_DIR"
+          gradle :phone:assembleRelease :wear:assembleRelease --no-daemon --stacktrace
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp phone/build/outputs/apk/release/phone-release.apk "$GITHUB_WORKSPACE/dist/MarvinDirect-Phone.apk"
+          cp wear/build/outputs/apk/release/wear-release.apk "$GITHUB_WORKSPACE/dist/MarvinDirect-PixelWatch.apk"
+          ls -lh "$GITHUB_WORKSPACE/dist/"
 
       - name: APKs als Download bereitstellen
         uses: actions/upload-artifact@v4
