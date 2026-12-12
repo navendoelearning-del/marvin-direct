@@ -12,12 +12,15 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -56,13 +59,21 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var activeJob: Job? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var isListening = false
+    private var isActivityResumed = false
     private var pulseAnimator: ObjectAnimator? = null
+
+    private val autoFollowUpRunnable = Runnable {
+        if (isActivityResumed && !isListening && MarvinPrefs.isAutoListen(this)) {
+            ensurePermissionAndListen()
+        }
+    }
 
     private lateinit var statusLabel: TextView
     private lateinit var transcriptLabel: TextView
@@ -119,6 +130,20 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        mainHandler.removeCallbacksAndMessages(null)
+        if (isListening) {
+            stopVoiceCapture()
+        }
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(EXTRA_FORCE_LISTEN, false)) {
@@ -131,6 +156,24 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val res = tts?.setLanguage(Locale.GERMAN)
             tts?.setSpeechRate(1.06f)
             ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    mainHandler.post {
+                        statusLabel.text = "Marvin spricht … (Tippen zum Unterbrechen)"
+                    }
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == "marvin_reply") {
+                        mainHandler.removeCallbacks(autoFollowUpRunnable)
+                        mainHandler.postDelayed(autoFollowUpRunnable, 400)
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {}
+            })
         }
     }
 
@@ -229,9 +272,17 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             background = micButtonBg
             elevation = dp(8).toFloat()
             setOnClickListener {
+                mainHandler.removeCallbacks(autoFollowUpRunnable)
+                val wasSpeaking = tts?.isSpeaking == true
                 tts?.stop()
+
                 if (isListening) {
                     stopVoiceCapture()
+                    statusLabel.text = "Pausiert (Tippen zum Sprechen)"
+                } else if (wasSpeaking) {
+                    // 1-Tipp Barge-In: kurz warten bis Audio-Fokus frei ist, dann sofort zuhören
+                    statusLabel.text = "Ich höre zu …"
+                    mainHandler.postDelayed({ ensurePermissionAndListen() }, 180)
                 } else {
                     ensurePermissionAndListen()
                 }
@@ -446,7 +497,7 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         settingsContainer.addView(ttsSwitch)
 
         autoListenSwitch = Switch(this).apply {
-            text = "Sofort zuhören beim Öffnen (Phone & Watch)"
+            text = "Dialog-Modus: Sofort & nach Antwort weiterhören"
             setTextColor(Color.parseColor("#E2E8F0"))
             setPadding(0, dp(6), 0, dp(14))
         }
@@ -504,7 +555,6 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         uiScope.launch {
             try {
-                // 1) Persistentes DataItem im Wearable DataLayer ablegen
                 val putReq = PutDataMapRequest.create(MarvinPrefs.DATA_LAYER_PATH).apply {
                     dataMap.putString("webhook_url", url)
                     dataMap.putString("auth_header_name", hName)
@@ -516,7 +566,6 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                 Wearable.getDataClient(this@PhoneMainActivity).putDataItem(putReq).await()
 
-                // 2) Direktes Sofort-Signal ueber MessageClient an alle verbundenen Uhren
                 val payloadJson = JSONObject().apply {
                     put("webhook_url", url)
                     put("auth_header_name", hName)
@@ -556,6 +605,7 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun startVoiceCapture() {
+        mainHandler.removeCallbacks(autoFollowUpRunnable)
         tts?.stop()
         vibrateShort(25)
 
@@ -587,13 +637,23 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                     override fun onError(error: Int) {
                         setListeningUi(false)
-                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
-                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                            error == SpeechRecognizer.ERROR_CLIENT
-                        ) {
-                            launchFallbackVoiceIntent()
-                        } else {
-                            statusLabel.text = "Keine Sprache erkannt (Tippen für Neustart)"
+                        when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                                statusLabel.text = "Bereit (Tippen zum Sprechen)"
+                            }
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                                // Kurz warten und einmal automatisch neu versuchen
+                                mainHandler.postDelayed({
+                                    if (isActivityResumed && !isListening) startVoiceCapture()
+                                }, 250)
+                            }
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                                launchFallbackVoiceIntent()
+                            }
+                            else -> {
+                                statusLabel.text = "Bereit (Tippen für Neustart)"
+                            }
                         }
                     }
 
@@ -651,8 +711,10 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun stopVoiceCapture() {
+        mainHandler.removeCallbacks(autoFollowUpRunnable)
         try {
             speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
         } catch (_: Exception) {}
         setListeningUi(false)
     }
@@ -682,6 +744,7 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun dispatchToMarvin(spokenText: String) {
+        mainHandler.removeCallbacks(autoFollowUpRunnable)
         transcriptLabel.text = spokenText
         statusLabel.text = "Marvin arbeitet …"
         answerLabel.text = "…"
@@ -700,8 +763,10 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 answerLabel.text = res.displayText
                 latencyBadge.text = String.format(Locale.GERMAN, "%.1f s", res.durationMs / 1000.0)
 
-                if (MarvinPrefs.isTtsEnabled(this@PhoneMainActivity) && ttsReady) {
+                if (MarvinPrefs.isTtsEnabled(this@PhoneMainActivity) && ttsReady && res.speechText.isNotBlank()) {
                     tts?.speak(res.speechText, TextToSpeech.QUEUE_FLUSH, null, "marvin_reply")
+                } else if (MarvinPrefs.isAutoListen(this@PhoneMainActivity) && isActivityResumed) {
+                    mainHandler.postDelayed(autoFollowUpRunnable, 500)
                 }
             }.onFailure { err ->
                 statusLabel.text = "Verbindungsfehler"
@@ -720,6 +785,7 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         pulseAnimator?.cancel()
         speechRecognizer?.destroy()
         tts?.stop()
