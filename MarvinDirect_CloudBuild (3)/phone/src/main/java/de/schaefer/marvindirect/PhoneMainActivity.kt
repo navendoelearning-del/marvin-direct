@@ -381,7 +381,7 @@ class PhoneMainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         settingsContainer.addView(settingsTitle)
 
         val urlCaption = TextView(this).apply {
-            text = "n8n Webhook-URL (POST mit Feld "anfrage"):"
+            text = "n8n Webhook-URL (POST mit Feld 'anfrage'):"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12.5f
             setPadding(0, dp(12), 0, dp(4))
