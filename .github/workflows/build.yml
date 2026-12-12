@@ -28,7 +28,7 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Syntax-Fixes anwenden & APKs kompilieren
+      - name: Signierte APKs kompilieren
         run: |
           PROJ_FILE=$(find . -maxdepth 4 -name "settings.gradle.kts" | head -n 1)
           if [ -z "$PROJ_FILE" ]; then
@@ -36,45 +36,20 @@ jobs:
             exit 1
           fi
           PROJ_DIR=$(dirname "$PROJ_FILE")
-          echo "Baue Projekt in Ordner: $PROJ_DIR"
           cd "$PROJ_DIR"
 
-          # Automatischer Fix für Regex-Backslashes & unmaskierte innere Anführungszeichen in .kt-Dateien
           python3 -c '
           import glob, re
-
           for p in glob.glob("**/WebhookClient.kt", recursive=True):
               txt = open(p, encoding="utf-8").read()
               txt = re.sub(r"(?<!\\)\\([\[\]\(\)sSdDwW*+?{}|^$.])", r"\\\\\1", txt)
               open(p, "w", encoding="utf-8").write(txt)
-              print("Fixed regex escapes in:", p)
-
-          for p in glob.glob("**/*.kt", recursive=True):
-              lines = open(p, encoding="utf-8").readlines()
-              changed = False
-              for i, line in enumerate(lines):
-                  # Falls in PhoneMainActivity Zeile 384 (oder ähnlich) innere JSON/Text-Quotes wie {"anfrage": ...} unmaskiert in einem normalen "..."-String stehen:
-                  if "\"\"\"" not in line and line.count("\"") >= 4 and ("anfrage" in line or "PhoneMainActivity.kt" in p and abs(i + 1 - 384) <= 3):
-                      print(f"Inspecting {p}:{i+1} -> {line.strip()}")
-                      first = line.find("\"")
-                      last = line.rfind("\"")
-                      if first != -1 and last > first:
-                          mid = line[first+1:last]
-                          # Maskiere nur Anführungszeichen im Inneren, die kein String-Concatenation (" + ") sind
-                          if "+" not in mid:
-                              mid_fixed = re.sub(r"(?<!\\)\"", r"\\\"", mid)
-                              if mid_fixed != mid:
-                                  lines[i] = line[:first+1] + mid_fixed + line[last:]
-                                  changed = True
-                                  print(f"Fixed inner quotes at {p}:{i+1} -> {lines[i].strip()}")
-              if changed:
-                  open(p, "w", encoding="utf-8").writelines(lines)
           '
 
-          gradle :phone:assembleRelease :wear:assembleRelease --no-daemon
+          gradle :phone:assembleDebug :wear:assembleDebug --no-daemon
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp phone/build/outputs/apk/release/phone-release.apk "$GITHUB_WORKSPACE/dist/MarvinDirect-Phone.apk"
-          cp wear/build/outputs/apk/release/wear-release.apk "$GITHUB_WORKSPACE/dist/MarvinDirect-PixelWatch.apk"
+          cp phone/build/outputs/apk/debug/phone-debug.apk "$GITHUB_WORKSPACE/dist/MarvinDirect-Phone.apk"
+          cp wear/build/outputs/apk/debug/wear-debug.apk "$GITHUB_WORKSPACE/dist/MarvinDirect-PixelWatch.apk"
           ls -lh "$GITHUB_WORKSPACE/dist/"
 
       - name: APKs als Download bereitstellen
